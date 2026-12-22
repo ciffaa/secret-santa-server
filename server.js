@@ -1,8 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const PORT = process.env.PORT || 3000;
+const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
+const ROOMS_FILE = path.join(DATA_DIR, "rooms.json");
 
 if (!BOT_TOKEN) {
   throw new Error("Set BOT_TOKEN in environment variables");
@@ -11,7 +15,6 @@ if (!BOT_TOKEN) {
 const app = express();
 app.use(express.json());
 
-// CORS для запросов из Telegram Mini App (GitHub Pages и др.)
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
@@ -22,7 +25,86 @@ app.use((req, res, next) => {
   next();
 });
 
-const rooms = new Map();
+function serializeRooms(roomsMap) {
+  const list = [];
+  for (const room of roomsMap.values()) {
+    list.push({
+      id: room.id,
+      title: room.title,
+      ownerId: room.ownerId,
+      status: room.status,
+      members: [...room.members.values()],
+      assignments: [...room.assignments.entries()],
+    });
+  }
+  return list;
+}
+
+function deserializeRooms(list) {
+  const map = new Map();
+  if (!Array.isArray(list)) return map;
+
+  for (const item of list) {
+    if (!item?.id) continue;
+    const members = new Map();
+    for (const m of item.members || []) {
+      members.set(Number(m.id), {
+        id: Number(m.id),
+        name: String(m.name || ""),
+        username: String(m.username || ""),
+        wishlist: String(m.wishlist || ""),
+      });
+    }
+    const assignments = new Map();
+    for (const pair of item.assignments || []) {
+      if (Array.isArray(pair) && pair.length === 2) {
+        assignments.set(Number(pair[0]), Number(pair[1]));
+      }
+    }
+    map.set(String(item.id), {
+      id: String(item.id),
+      title: String(item.title || "Тайный Санта"),
+      ownerId: Number(item.ownerId),
+      status: item.status === "drawn" ? "drawn" : "open",
+      members,
+      assignments,
+    });
+  }
+  return map;
+}
+
+function loadRooms() {
+  try {
+    if (!fs.existsSync(ROOMS_FILE)) {
+      return new Map();
+    }
+    const raw = fs.readFileSync(ROOMS_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    return deserializeRooms(parsed);
+  } catch (err) {
+    console.warn("Failed to load rooms.json, starting empty:", err.message);
+    return new Map();
+  }
+}
+
+let saveQueue = Promise.resolve();
+
+function saveRooms() {
+  const payload = JSON.stringify(serializeRooms(rooms), null, 2);
+  saveQueue = saveQueue
+    .then(async () => {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+      const tmpFile = `${ROOMS_FILE}.tmp`;
+      await fs.promises.writeFile(tmpFile, payload, "utf8");
+      await fs.promises.rename(tmpFile, ROOMS_FILE);
+    })
+    .catch((err) => {
+      console.error("Failed to save rooms.json:", err.message);
+    });
+  return saveQueue;
+}
+
+const rooms = loadRooms();
 
 function verifyInitData(initData, botToken, maxAgeSec = 86400) {
   if (!initData || typeof initData !== "string") return null;
@@ -117,10 +199,10 @@ function escapeHtml(str) {
 }
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true });
+  res.json({ ok: true, roomsCount: rooms.size });
 });
 
-app.post("/api/rooms", requireTelegramUser, (req, res) => {
+app.post("/api/rooms", requireTelegramUser, async (req, res) => {
   const roomId = crypto.randomBytes(6).toString("hex");
   const title = String(req.body?.title || "Тайный Санта").slice(0, 80);
   const creator = req.tgUser;
@@ -145,6 +227,8 @@ app.post("/api/rooms", requireTelegramUser, (req, res) => {
   };
 
   rooms.set(roomId, room);
+  await saveRooms();
+
   res.status(201).json({
     roomId,
     title: room.title,
@@ -152,7 +236,7 @@ app.post("/api/rooms", requireTelegramUser, (req, res) => {
   });
 });
 
-app.post("/api/rooms/:roomId/join", requireTelegramUser, (req, res) => {
+app.post("/api/rooms/:roomId/join", requireTelegramUser, async (req, res) => {
   const room = rooms.get(req.params.roomId);
   if (!room) return res.status(404).json({ error: "Room not found" });
 
@@ -174,6 +258,8 @@ app.post("/api/rooms/:roomId/join", requireTelegramUser, (req, res) => {
     username: u.username || existing?.username || "",
     wishlist,
   });
+
+  await saveRooms();
 
   res.json({
     roomId: room.id,
@@ -205,6 +291,7 @@ app.post("/api/rooms/:roomId/draw", requireTelegramUser, async (req, res) => {
 
   room.assignments = drawCircleAssignments(memberIds);
   room.status = "drawn";
+  await saveRooms();
 
   for (const [giverId, receiverId] of room.assignments.entries()) {
     const receiver = room.members.get(receiverId);
@@ -280,5 +367,5 @@ app.post("/bot/webhook", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Secret Santa backend listening on :${PORT}`);
+  console.log(`Secret Santa backend listening on :${PORT}, rooms loaded: ${rooms.size}`);
 });
